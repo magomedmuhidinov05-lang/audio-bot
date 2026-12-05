@@ -16,6 +16,7 @@ import os
 import asyncio
 import logging
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from telegram import (
     Update,
@@ -76,6 +77,14 @@ db_pool = None  # пул соединений с базой, создаётся 
 
 # ──────────────────────────── База данных ────────────────────────────
 
+def clean_database_url(url: str) -> str:
+    """Убирает из строки подключения параметры, которые asyncpg не понимает
+    (например channel_binding из строки Neon) — иначе сервер их отвергает."""
+    parts = urlsplit(url.strip())
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k != "channel_binding"]
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 async def init_db():
     """Создаёт пул соединений и таблицы, если указана DATABASE_URL.
     Без неё бот работает как раньше, просто без надёжной памяти между перезапусками."""
@@ -83,7 +92,13 @@ async def init_db():
     if not DATABASE_URL:
         logger.info("DATABASE_URL не задан — привязки каналов и шаблоны не переживут перезапуск.")
         return
-    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+    db_pool = await asyncpg.create_pool(
+        clean_database_url(DATABASE_URL),
+        min_size=1,
+        max_size=3,
+        timeout=60,  # Neon может просыпаться несколько секунд
+        statement_cache_size=0,  # совместимо с пулером Neon (pgbouncer)
+    )
     async with db_pool.acquire() as conn:
         await conn.execute(
             """
@@ -189,15 +204,6 @@ async def db_get_template(user_id: int, name: str):
     return row["title"], row["artist"], row["cover"]
 
 
-async def db_delete_template(user_id: int, name: str):
-    if not db_pool:
-        return
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM templates WHERE user_id = $1 AND name = $2", user_id, name
-        )
-
-
 async def get_user_channel(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     """Канал пользователя: сперва из кэша в памяти (user_data), иначе из базы."""
     if "channel_id" in context.user_data:
@@ -216,7 +222,10 @@ async def remember_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     known = context.bot_data.setdefault("known_users", set())
     known.add(update.effective_user.id)
-    await db_remember_user(update.effective_user.id)
+    try:
+        await db_remember_user(update.effective_user.id)
+    except Exception:
+        logger.exception("Не удалось записать пользователя в базу")
 
 
 # ──────────────────────────── Клавиатуры ────────────────────────────
@@ -419,7 +428,10 @@ async def handle_forwarded_channel(update: Update, context: ContextTypes.DEFAULT
     context.user_data["channel_id"] = chat.id
     context.user_data["channel_title"] = chat.title
     context.user_data["state"] = STATE_NONE
-    await db_set_channel(update.effective_user.id, chat.id, chat.title)
+    try:
+        await db_set_channel(update.effective_user.id, chat.id, chat.title)
+    except Exception:
+        logger.exception("Не удалось сохранить канал в базу")
     await update.message.reply_text(f"Готово! Канал «{chat.title}» привязан ✅")
 
 
@@ -573,7 +585,15 @@ async def save_template_finish(update: Update, context: ContextTypes.DEFAULT_TYP
         with open(cover_path, "rb") as f:
             cover_bytes = f.read()
 
-    await db_save_template(user_id, name, title, artist, cover_bytes)
+    try:
+        await db_save_template(user_id, name, title, artist, cover_bytes)
+    except Exception as e:
+        logger.exception("Не удалось сохранить шаблон")
+        await update.message.reply_text(
+            f"Не получилось сохранить шаблон: {e}", reply_markup=main_menu_keyboard()
+        )
+        return
+
     context.user_data["state"] = STATE_NONE
     await update.message.reply_text(
         f"Шаблон «{name}» сохранён ✅ Применить его позже можно командой /templates.",
@@ -1027,8 +1047,17 @@ async def setup_commands(application: Application):
 
 
 async def post_init(application: Application):
-    await init_db()
-    await setup_commands(application)
+    """Подключает базу, обновляет меню команд и регистрирует вебхук.
+    Если база недоступна, бот всё равно запускается — просто без неё."""
+    try:
+        await init_db()
+    except Exception:
+        logger.exception("Не удалось подключиться к базе данных — работаю без неё")
+
+    try:
+        await setup_commands(application)
+    except Exception:
+        logger.exception("Не удалось обновить меню команд")
 
     webhook_url = os.environ.get("WEBHOOK_URL", "").rstrip("/")
     if webhook_url:
@@ -1065,6 +1094,9 @@ async def run_with_webhook(application: Application, port: int):
     )
 
     async with application:
+        # post_init сам не вызывается, когда приложение запущено не через
+        # run_polling/run_webhook, поэтому вызываем его вручную
+        await post_init(application)
         await application.start()
         server = uvicorn.Server(
             uvicorn.Config(app=starlette_app, host="0.0.0.0", port=port, log_level="warning")
@@ -1086,7 +1118,7 @@ def main():
         Application.builder()
         .token(BOT_TOKEN)
         .persistence(persistence)
-        .post_init(post_init)
+        .post_init(post_init)  # используется только в режиме polling
         .build()
     )
 
