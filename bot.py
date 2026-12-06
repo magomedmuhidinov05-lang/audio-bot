@@ -245,17 +245,22 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     buttons.append([InlineKeyboardButton("🎙 Сделать голосовым", callback_data="make_voice")])
     if db_pool:
         buttons.append(
+            [InlineKeyboardButton("📄 Шаблоны", callback_data="show_templates")]
+        )
+        buttons.append(
             [InlineKeyboardButton("💾 Сохранить как шаблон", callback_data="save_template")]
         )
     buttons.append([InlineKeyboardButton("✅ Готово, отправить файл", callback_data="finish")])
     return InlineKeyboardMarkup(buttons)
 
 
-def templates_keyboard(names: list) -> InlineKeyboardMarkup:
+def templates_keyboard(names: list, with_back: bool = False) -> InlineKeyboardMarkup:
     buttons = [
         [InlineKeyboardButton(f"📄 {name}", callback_data=f"use_template:{name}")]
         for name in names
     ]
+    if with_back:
+        buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="back_menu")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -509,6 +514,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_recognize(update, context, query)
     elif query.data == "make_voice":
         await handle_make_voice(update, context, query)
+    elif query.data == "show_templates":
+        await handle_show_templates(update, context, query)
+    elif query.data == "back_menu":
+        await query.edit_message_text("Что меняем?", reply_markup=main_menu_keyboard())
     elif query.data == "save_template":
         await handle_save_template_start(update, context, query)
     elif query.data.startswith("use_template:"):
@@ -553,6 +562,27 @@ async def handle_recognize(update: Update, context: ContextTypes.DEFAULT_TYPE, q
 
 
 # ──────────────────────────── Шаблоны ────────────────────────────
+
+async def handle_show_templates(update: Update, context: ContextTypes.DEFAULT_TYPE, query):
+    if not db_pool:
+        await query.edit_message_text(
+            "Шаблоны работают только при подключённой базе данных (DATABASE_URL).",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    names = await db_list_templates(update.effective_user.id)
+    if not names:
+        await query.edit_message_text(
+            "У тебя пока нет сохранённых шаблонов. Заполни название, исполнителя "
+            "или обложку и нажми «💾 Сохранить как шаблон».",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    await query.edit_message_text(
+        "Выбери шаблон, который применить к этому файлу:",
+        reply_markup=templates_keyboard(names, with_back=True),
+    )
+
 
 async def handle_save_template_start(update: Update, context: ContextTypes.DEFAULT_TYPE, query):
     if not db_pool:
